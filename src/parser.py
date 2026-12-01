@@ -7,7 +7,6 @@ PDF Parsers for BC Court Lists:
 
 import re
 import io
-import pdfplumber
 
 def clean_court_name_from_filename(filename):
     base = filename.replace('.pdf', '')
@@ -68,18 +67,21 @@ def parse_provincial_daily_or_advance(pdf_bytes, filename=""):
         'total_pages': 0
     }
 
+    import pdfplumber
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         metadata['total_pages'] = len(pdf.pages)
         for page in pdf.pages:
             raw_text = page.extract_text() or ""
             page_court_date = metadata['court_date']
             
-            # Extract header metadata
+            # Extract header metadata (take first date on page as initial page date)
+            found_page_date = False
             for line in raw_text.splitlines():
-                if "Court Date:" in line:
+                if not found_page_date and "Court Date:" in line:
                     m_date = re.search(r"Court Date:\s*([0-9A-Za-z-]+)", line)
                     if m_date:
                         page_court_date = m_date.group(1).strip()
+                        found_page_date = True
                         if not metadata['court_date']:
                             metadata['court_date'] = page_court_date
                 if "Report ID:" in line:
@@ -109,6 +111,13 @@ def parse_provincial_daily_or_advance(pdf_bytes, filename=""):
 
             for l_words in lines:
                 line_str = " ".join(w['text'] for w in sorted(l_words, key=lambda x: x['x0']))
+                if "Court Date:" in line_str:
+                    m_date = re.search(r"Court Date:\s*([0-9A-Za-z-]+)", line_str)
+                    if m_date:
+                        if current_rec:
+                            records.append(current_rec)
+                            current_rec = None
+                        page_court_date = m_date.group(1).strip()
                 if "Room:" in line_str:
                     m_rm = re.search(r"Room:\s*(\S+)", line_str)
                     if m_rm:
@@ -215,15 +224,19 @@ def parse_supreme_daily(pdf_bytes, filename=""):
         'total_pages': 0
     }
 
+    import pdfplumber
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         metadata['total_pages'] = len(pdf.pages)
         for page in pdf.pages:
             raw_text = page.extract_text() or ""
+            page_court_date = metadata['court_date']
             for line in raw_text.splitlines():
                 if "Date:" in line:
                     m_date = re.search(r"Date:\s*([0-9A-Za-z-]+)", line)
-                    if m_date and not metadata['court_date']:
-                        metadata['court_date'] = m_date.group(1).strip()
+                    if m_date:
+                        page_court_date = m_date.group(1).strip()
+                        if not metadata['court_date']:
+                            metadata['court_date'] = page_court_date
 
             words = page.extract_words()
             top_words = [w for w in words if w['top'] < 50]
@@ -257,7 +270,7 @@ def parse_supreme_daily(pdf_bytes, filename=""):
                         'court_level': 'Supreme',
                         'court_name': clean_court_name_from_filename(filename) if filename else metadata['court_name'],
                         'room': cols['rm'] or prev_rm,
-                        'court_date': metadata['court_date'],
+                        'court_date': page_court_date,
                         'session_time': cols['time'] or prev_time,
                         'item_no': '',
                         'file_number': cols['case_no'] or prev_case,
@@ -319,15 +332,21 @@ def parse_completed_list(pdf_bytes, filename="", court_level="Provincial"):
         'total_pages': 0
     }
 
+    import pdfplumber
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         metadata['total_pages'] = len(pdf.pages)
         for page in pdf.pages:
             raw_text = page.extract_text() or ""
+            page_court_date = metadata['court_date']
+            found_page_date = False
             for line in raw_text.splitlines():
-                if "For Files Appearing on" in line:
+                if not found_page_date and "For Files Appearing on" in line:
                     m_date = re.search(r"For Files Appearing on\s*([0-9A-Za-z-]+)", line)
-                    if m_date and not metadata['court_date']:
-                        metadata['court_date'] = m_date.group(1).strip()
+                    if m_date:
+                        page_court_date = m_date.group(1).strip()
+                        found_page_date = True
+                        if not metadata['court_date']:
+                            metadata['court_date'] = page_court_date
                 if "Report Id:" in line or "Report ID:" in line:
                     m_rep = re.search(r"Report Id:\s*([^\s]+)\s+Report Date:\s*(.+)", line, re.IGNORECASE)
                     if m_rep:
@@ -350,6 +369,16 @@ def parse_completed_list(pdf_bytes, filename="", court_level="Provincial"):
 
             for l_words in lines:
                 line_str = " ".join(w['text'] for w in sorted(l_words, key=lambda x: x['x0']))
+                if "For Files Appearing on" in line_str:
+                    m_date = re.search(r"For Files Appearing on\s*([0-9A-Za-z-]+)", line_str)
+                    if m_date:
+                        if current_rec:
+                            records.append(current_rec)
+                            current_rec = None
+                        page_court_date = m_date.group(1).strip()
+                        if not metadata['court_date']:
+                            metadata['court_date'] = page_court_date
+                    continue
                 if "File Number" in line_str and "Description" in line_str:
                     continue
 
@@ -372,7 +401,7 @@ def parse_completed_list(pdf_bytes, filename="", court_level="Provincial"):
                         'court_level': court_level,
                         'court_name': clean_court_name_from_filename(filename) if filename else metadata['court_name'],
                         'room': current_rm,
-                        'court_date': metadata['court_date'],
+                        'court_date': page_court_date,
                         'session_time': '',
                         'item_no': '',
                         'file_number': cols['file_number'] or prev_file,

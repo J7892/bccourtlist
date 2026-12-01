@@ -5,3 +5,10 @@ __pycache__/
 *.tmp
 data/raw_pdf/
 court_data.db-journal
+data/*.db
+data/*.db.gz
+data/*.db-wal
+data/*.db-shm
+data/*.csv
+data/*.csv.gz
+data/*.json

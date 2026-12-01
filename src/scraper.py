@@ -11,19 +11,22 @@ Features:
 - Checks for file-level duplicates using SHA256 hashes against `processed_files`.
 - Thread-safe batch writes to SQLite database `data/court_data.db`.
 - Updates dispositions and results on completed cases.
-- Exports advanced lists separately into JSON / CSV format (`data/advanced_lists.json` and `data/advanced_lists.csv`).
-- Exports daily / completed records into `data/daily_court_lists.json` and `data/daily_court_lists.csv` for dashboard use.
+- Exports gzipped JSON datasets (`data/advanced_lists.json.gz`, `data/daily_court_lists.json.gz`) and monthly historical shards (`data/archive/YYYY-MM.json.gz` + `manifest.json`) for GitHub Pages.
+- Compresses SQLite database and bulk CSVs (`*.gz`) for GitHub Release storage.
 """
 
+import io
 import os
 import re
 import csv
+import gzip
 import json
 import time
 import shutil
 import hashlib
 import logging
 import urllib.request
+from collections import defaultdict
 from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -214,6 +217,68 @@ def save_appearances_to_db(conn, table_name, records, is_completed=False, source
 
     return saved, updated
 
+def _write_gzip_bytes(path, raw_bytes):
+    """Writes deterministic gzip output (mtime=0) so unchanged shards produce zero git diff."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=6, mtime=0) as gz_f:
+            gz_f.write(raw_bytes)
+
+
+def _write_gzip_json(path, obj):
+    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    _write_gzip_bytes(path, payload)
+
+
+def _write_gzip_csv(path, rows):
+    if not rows:
+        return
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=rows[0].keys())
+    writer.writeheader()
+    writer.writerows(rows)
+    _write_gzip_bytes(path, buf.getvalue().encode("utf-8"))
+
+
+def _parse_court_date(d_str):
+    from datetime import datetime
+    if not d_str:
+        return None
+    try:
+        return datetime.strptime(d_str.strip().upper(), "%d-%b-%Y")
+    except Exception:
+        return None
+
+
+def _to_compact_archive_row(r):
+    return {
+        'fn': r['file_number'],
+        'nm': r['name'],
+        'cd': r['court_date'] or '',
+        'cn': r['court_name'],
+        'cl': r['court_level'],
+        'rm': r['room'] or '',
+        'tm': r['session_time'] or '',
+        'cnt': r['cnt'] or '',
+        'ch': r['charge_description'] or '',
+        'rs': r['result'] or '',
+        'dp': r['disposition'] or '',
+        'st': r['status'] or 'Scheduled',
+        'pr': r['proc'] or '',
+        'ic': r['ic'] or '',
+        'cs': r['counsel'] or '',
+        'rsn': r['rsn'] or '',
+        'loc': r['location_of_offence'] or '',
+        'pl': r['plea'] or '',
+        'el': r['elec'] or '',
+        'ag': r['age'] or '',
+        'vc': r['vc'] or '',
+        'li': r['lesser_included'] or '',
+        'af': r['agency_file'] or '',
+        'na': r['next_appearance'] or ''
+    }
+
+
 def export_data_files(conn, output_dir, days_window=30):
     from datetime import datetime, timedelta
     os.makedirs(output_dir, exist_ok=True)
@@ -222,116 +287,112 @@ def export_data_files(conn, output_dir, days_window=30):
     # 1. Purge expired dates from advanced_appearances so it stays a 5-day snapshot
     purge_expired_advanced_appearances(conn)
 
-    # 2. Export Advanced appearances (compact JSON + CSV)
-    cur.execute("SELECT * FROM advanced_appearances ORDER BY court_date, court_name, file_number")
+    # 2. Export Advanced appearances (gzipped JSON for frontend + gzipped CSV for release)
+    cur.execute("SELECT * FROM advanced_appearances")
     adv_rows = [dict(row) for row in cur.fetchall()]
-    
-    adv_json_path = os.path.join(output_dir, "advanced_lists.json")
-    with open(adv_json_path, "w", encoding="utf-8") as f:
-        # Minified JSON eliminates ~30-40% unnecessary whitespace
-        json.dump(adv_rows, f, separators=(',', ':'))
-    
-    adv_csv_path = os.path.join(output_dir, "advanced_lists.csv")
+    adv_rows.sort(key=lambda r: (
+        _parse_court_date(r.get('court_date')) or datetime.max,
+        r.get('court_name') or '',
+        r.get('file_number') or '',
+        r.get('cnt') or '',
+        r.get('id') or 0
+    ))
+
+    adv_json_gz_path = os.path.join(output_dir, "advanced_lists.json.gz")
+    _write_gzip_json(adv_json_gz_path, adv_rows)
+
+    adv_csv_gz_path = os.path.join(output_dir, "advanced_lists.csv.gz")
     if adv_rows:
-        with open(adv_csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=adv_rows[0].keys())
-            writer.writeheader()
-            writer.writerows(adv_rows)
+        _write_gzip_csv(adv_csv_gz_path, adv_rows)
 
-    # 3. Export Centralized Appearances
-    # Full export into CSV for bulk analysis / records
-    cur.execute("SELECT * FROM appearances ORDER BY court_date DESC, court_name, file_number")
+    # 3. Export Centralized Appearances sorted chronologically (newest date first)
+    cur.execute("SELECT * FROM appearances")
     all_app_rows = [dict(row) for row in cur.fetchall()]
+    all_app_rows.sort(key=lambda r: (
+        -(_parse_court_date(r.get('court_date')) or datetime.min).toordinal(),
+        r.get('court_name') or '',
+        r.get('file_number') or '',
+        r.get('cnt') or '',
+        r.get('id') or 0
+    ))
 
-    app_csv_path = os.path.join(output_dir, "daily_court_lists.csv")
+    # Gzipped full CSV for GitHub Release bulk download (ignored by git)
+    app_csv_gz_path = os.path.join(output_dir, "daily_court_lists.csv.gz")
     if all_app_rows:
-        with open(app_csv_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=all_app_rows[0].keys())
-            writer.writeheader()
-            writer.writerows(all_app_rows)
+        _write_gzip_csv(app_csv_gz_path, all_app_rows)
 
-    # For JSON (used directly by the browser dashboard):
-    # Keep rolling window (last 30 days of court dates) to keep browser load lightning fast
+    # Rolling 30-day window (gzipped JSON for instant browser startup)
     recent_app_rows = []
+    latest_dt = None
     if all_app_rows:
-        parsed_dates = []
-        for r in all_app_rows:
-            d_str = r.get('court_date') or ''
-            try:
-                dt = datetime.strptime(d_str.strip().upper(), "%d-%b-%Y")
-                parsed_dates.append(dt)
-            except Exception:
-                pass
-        
+        parsed_dates = [dt for dt in (_parse_court_date(r.get('court_date')) for r in all_app_rows) if dt is not None]
         if parsed_dates:
-            max_dt = max(parsed_dates)
-            cutoff_dt = max_dt - timedelta(days=days_window)
-            
+            latest_dt = max(parsed_dates)
+            cutoff_dt = latest_dt - timedelta(days=days_window)
             for r in all_app_rows:
-                d_str = r.get('court_date') or ''
-                try:
-                    dt = datetime.strptime(d_str.strip().upper(), "%d-%b-%Y")
-                    if dt >= cutoff_dt:
-                        recent_app_rows.append(r)
-                except Exception:
+                dt = _parse_court_date(r.get('court_date'))
+                if dt is None or dt >= cutoff_dt:
                     recent_app_rows.append(r)
         else:
             recent_app_rows = all_app_rows
-    else:
-        recent_app_rows = []
 
-    app_json_path = os.path.join(output_dir, "daily_court_lists.json")
-    with open(app_json_path, "w", encoding="utf-8") as f:
-        json.dump(recent_app_rows, f, separators=(',', ':'))
+    app_json_gz_path = os.path.join(output_dir, "daily_court_lists.json.gz")
+    _write_gzip_json(app_json_gz_path, recent_app_rows)
 
-    # 4. Generate Complete Historical Archive Search Index
-    # Stored compactly for on-demand search across ALL past records
-    archive_rows = []
+    # 4. Generate Monthly Sharded Historical Archive (data/archive/YYYY-MM.json.gz + manifest.json)
+    archive_dir = os.path.join(output_dir, "archive")
+    os.makedirs(archive_dir, exist_ok=True)
+
+    shards_by_month = defaultdict(list)
+    month_labels = {}
     for r in all_app_rows:
-        archive_rows.append({
-            'fn': r['file_number'],
-            'nm': r['name'],
-            'cd': r['court_date'] or '',
-            'cn': r['court_name'],
-            'cl': r['court_level'],
-            'rm': r['room'] or '',
-            'tm': r['session_time'] or '',
-            'cnt': r['cnt'] or '',
-            'ch': r['charge_description'] or '',
-            'rs': r['result'] or '',
-            'dp': r['disposition'] or '',
-            'st': r['status'] or 'Scheduled',
-            'pr': r['proc'] or '',
-            'ic': r['ic'] or '',
-            'cs': r['counsel'] or '',
-            'rsn': r['rsn'] or '',
-            'loc': r['location_of_offence'] or '',
-            'pl': r['plea'] or '',
-            'el': r['elec'] or '',
-            'ag': r['age'] or '',
-            'vc': r['vc'] or '',
-            'li': r['lesser_included'] or '',
-            'af': r['agency_file'] or '',
-            'na': r['next_appearance'] or ''
+        dt = _parse_court_date(r.get('court_date'))
+        if dt is not None:
+            month_key = dt.strftime("%Y-%m")
+            if month_key not in month_labels:
+                month_labels[month_key] = dt.strftime("%b %Y")
+        else:
+            month_key = "unknown"
+            month_labels[month_key] = "Undated"
+        shards_by_month[month_key].append(_to_compact_archive_row(r))
+
+    manifest_shards = []
+    for month_key in sorted(shards_by_month.keys(), reverse=True):
+        rows_for_month = shards_by_month[month_key]
+        shard_rel_path = f"data/archive/{month_key}.json.gz"
+        shard_abs_path = os.path.join(archive_dir, f"{month_key}.json.gz")
+        _write_gzip_json(shard_abs_path, rows_for_month)
+        manifest_shards.append({
+            "month": month_key,
+            "label": month_labels[month_key],
+            "file": shard_rel_path,
+            "count": len(rows_for_month)
         })
-    archive_json_path = os.path.join(output_dir, "archive_index.json")
-    with open(archive_json_path, "w", encoding="utf-8") as f:
-        json.dump(archive_rows, f, separators=(',', ':'))
 
-    # 5. Sync to docs/data for GitHub Pages hosting
-    docs_data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "data")
-    if os.path.exists(docs_data_dir):
-        shutil.copy2(adv_json_path, os.path.join(docs_data_dir, "advanced_lists.json"))
-        if adv_rows:
-            shutil.copy2(adv_csv_path, os.path.join(docs_data_dir, "advanced_lists.csv"))
-        shutil.copy2(app_json_path, os.path.join(docs_data_dir, "daily_court_lists.json"))
-        shutil.copy2(archive_json_path, os.path.join(docs_data_dir, "archive_index.json"))
-        if all_app_rows:
-            shutil.copy2(app_csv_path, os.path.join(docs_data_dir, "daily_court_lists.csv"))
+    manifest = {
+        "total_records": len(all_app_rows),
+        "latest_court_date": latest_dt.strftime("%d-%b-%Y").upper() if latest_dt else "",
+        "shards": manifest_shards
+    }
+    manifest_path = os.path.join(archive_dir, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
 
-    logging.info(f"Exported {len(adv_rows)} advanced rows (compact JSON) to {adv_json_path}")
-    logging.info(f"Exported {len(recent_app_rows)} recent appearances ({days_window}-day window) to {app_json_path}")
-    logging.info(f"Exported {len(archive_rows)} total appearances to archive search index: {archive_json_path}")
+    logging.info(f"Exported {len(adv_rows)} advanced rows to {adv_json_gz_path}")
+    logging.info(f"Exported {len(recent_app_rows)} recent appearances ({days_window}-day window) to {app_json_gz_path}")
+    logging.info(f"Exported {len(all_app_rows)} archive rows across {len(manifest_shards)} monthly shards in {archive_dir}")
+
+
+def compress_db_for_release(db_path):
+    """Compresses SQLite database to court_data.db.gz after connection is closed (for GitHub Release storage)."""
+    if not os.path.exists(db_path):
+        return
+    gz_path = db_path + ".gz"
+    with open(db_path, "rb") as src_f, open(gz_path, "wb") as raw_out:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_out, compresslevel=6, mtime=0) as gz_out:
+            shutil.copyfileobj(src_f, gz_out, length=1024 * 1024)
+    size_mb = os.path.getsize(gz_path) / (1024 * 1024)
+    logging.info(f"Compressed SQLite DB for release: {gz_path} ({size_mb:.2f} MB)")
 
 
 
@@ -422,14 +483,23 @@ def run_pipeline(limit_per_category=None, max_workers=MAX_WORKERS):
                     total_records += len(records)
                     logging.info(f"Processed {filename}: {len(records)} records (Saved: {saved}, Updated: {updated})")
 
-    # Export latest dataset for dashboard
+    # Export latest dataset for dashboard and compress DB for GitHub Release
     export_data_files(conn, data_dir)
     conn.close()
+    compress_db_for_release(os.path.join(data_dir, "court_data.db"))
 
     elapsed = time.time() - start_time
     logging.info(f"Pipeline complete in {elapsed:.1f}s! Downloaded: {total_downloaded}, Skipped (duplicate): {total_skipped}, Total Records Extracted: {total_records}")
 
 if __name__ == "__main__":
     import sys
-    limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
-    run_pipeline(limit_per_category=limit)
+    if "--export-only" in sys.argv:
+        init_db()
+        conn = get_connection()
+        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+        export_data_files(conn, data_dir)
+        conn.close()
+        compress_db_for_release(os.path.join(data_dir, "court_data.db"))
+    else:
+        limit = int(sys.argv[1]) if len(sys.argv) > 1 else None
+        run_pipeline(limit_per_category=limit)

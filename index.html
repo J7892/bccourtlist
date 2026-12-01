@@ -32,11 +32,16 @@
 <body>
 
 <nav class="navbar navbar-dark mb-4 py-3 shadow-sm">
-  <div class="container-fluid px-4">
+  <div class="container-fluid px-4 d-flex flex-wrap justify-content-between align-items-center gap-2">
     <span class="navbar-brand mb-0 h1 fs-5">
       <i class="bi bi-bank2 me-2"></i>BC Criminal Court Appearance Dashboard
     </span>
-    <span class="text-light opacity-75 small" id="lastUpdatedTime">Loading dataset...</span>
+    <div class="d-flex align-items-center gap-3">
+      <span class="text-light opacity-75 small" id="lastUpdatedTime">Loading dataset...</span>
+      <a href="https://github.com/J7892/bccourtlist/releases/tag/db-state" target="_blank" rel="noopener" class="btn btn-sm btn-outline-light py-1 px-2" title="Download full CSV and SQLite database">
+        <i class="bi bi-download me-1"></i>Bulk Data (CSV / DB)
+      </a>
+    </div>
   </div>
 </nav>
 
@@ -68,6 +73,19 @@
       </button>
     </li>
   </ul>
+
+  <!-- Archive Month Selector Bar (visible on Historical Archive tab) -->
+  <div id="archiveMonthBar" class="d-none mb-3 px-3 py-2 rounded bg-white border">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+      <div class="d-flex align-items-center gap-2">
+        <span class="small fw-semibold text-secondary"><i class="bi bi-calendar3 me-1"></i>Archive Period:</span>
+        <select id="archiveMonthFilter" class="form-select form-select-sm" style="width: auto; min-width: 220px;" onchange="onArchiveMonthChange()">
+          <option value="all">All Months</option>
+        </select>
+      </div>
+      <span class="small text-muted" id="archiveShardStatus">Monthly compressed shards</span>
+    </div>
+  </div>
 
   <!-- Filter Card -->
   <div class="card card-filter mb-4 p-3 bg-white">
@@ -249,7 +267,9 @@
 <script>
   let dailyData = [];
   let advanceData = [];
-  let archiveData = null; // Loaded on-demand when searching historical records
+  let archiveManifest = null;
+  let archiveShardCache = new Map(); // month -> unpacked rows[]
+  let activeArchiveRows = [];        // rows for currently selected archive scope
   let currentDataset = 'daily';
   let filteredData = [];
   let currentPage = 1;
@@ -451,72 +471,172 @@
     modal.show();
   }
 
-  async function loadArchiveData() {
-    if (archiveData !== null) return archiveData;
-    showToast("Loading full historical archive index...");
-    try {
-      const res = await fetch('data/archive_index.json');
-      if (res.ok) {
-        const raw = await res.json();
-        // Unpack compact keys into standard object format
-        archiveData = raw.map(r => ({
-          file_number: r.fn,
-          name: r.nm,
-          court_date: r.cd,
-          court_name: r.cn,
-          court_level: r.cl,
-          room: r.rm,
-          session_time: r.tm,
-          cnt: r.cnt,
-          charge_description: r.ch,
-          result: r.rs,
-          disposition: r.dp,
-          status: r.st,
-          proc: r.pr,
-          ic: r.ic,
-          counsel: r.cs,
-          rsn: r.rsn,
-          location_of_offence: r.loc,
-          plea: r.pl,
-          elec: r.el,
-          age: r.ag,
-          vc: r.vc,
-          lesser_included: r.li,
-          agency_file: r.af,
-          next_appearance: r.na
-        }));
-        document.getElementById('archiveCount').innerText = archiveData.length.toLocaleString();
-        return archiveData;
-      }
-    } catch (e) {
-      console.error("Error loading archive index:", e);
-      showToast("Error loading historical archive.");
+  async function fetchJsonGz(url) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    // Detect gzip magic header (0x1f 0x8b); handles both raw .gz responses and Content-Encoding auto-decompression
+    if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+      const ds = new DecompressionStream('gzip');
+      const stream = new Blob([buf]).stream().pipeThrough(ds);
+      return await new Response(stream).json();
     }
-    return [];
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+
+  function unpackArchiveRow(r) {
+    return {
+      file_number: r.fn,
+      name: r.nm,
+      court_date: r.cd,
+      court_name: r.cn,
+      court_level: r.cl,
+      room: r.rm,
+      session_time: r.tm,
+      cnt: r.cnt,
+      charge_description: r.ch,
+      result: r.rs,
+      disposition: r.dp,
+      status: r.st,
+      proc: r.pr,
+      ic: r.ic,
+      counsel: r.cs,
+      rsn: r.rsn,
+      location_of_offence: r.loc,
+      plea: r.pl,
+      elec: r.el,
+      age: r.ag,
+      vc: r.vc,
+      lesser_included: r.li,
+      agency_file: r.af,
+      next_appearance: r.na
+    };
+  }
+
+  function populateArchiveMonthFilter() {
+    if (!archiveManifest || !Array.isArray(archiveManifest.shards)) return;
+    const select = document.getElementById('archiveMonthFilter');
+    const total = (archiveManifest.total_records || 0).toLocaleString();
+    select.innerHTML = `<option value="all">All Months (${total})</option>`;
+    archiveManifest.shards.forEach(s => {
+      const opt = document.createElement('option');
+      opt.value = s.month;
+      opt.innerText = `${s.label} (${(s.count || 0).toLocaleString()})`;
+      select.appendChild(opt);
+    });
+    // Default to newest single month only if archive grows very large (>350k rows); otherwise All Months
+    if ((archiveManifest.total_records || 0) > 350000 && archiveManifest.shards.length > 0) {
+      select.value = archiveManifest.shards[0].month;
+    } else {
+      select.value = 'all';
+    }
+  }
+
+  async function loadArchiveShard(shard) {
+    if (archiveShardCache.has(shard.month)) {
+      return archiveShardCache.get(shard.month);
+    }
+    const raw = await fetchJsonGz(shard.file);
+    const unpacked = raw.map(unpackArchiveRow);
+    archiveShardCache.set(shard.month, unpacked);
+    return unpacked;
+  }
+
+  async function loadArchiveData(scopeOverride = null) {
+    try {
+      if (!archiveManifest) {
+        const res = await fetch('data/archive/manifest.json');
+        if (!res.ok) throw new Error('Manifest unavailable');
+        archiveManifest = await res.json();
+        document.getElementById('archiveCount').innerText = (archiveManifest.total_records || 0).toLocaleString();
+        populateArchiveMonthFilter();
+      }
+
+      const select = document.getElementById('archiveMonthFilter');
+      if (scopeOverride) {
+        select.value = scopeOverride;
+      }
+      const scope = select.value || 'all';
+      const shards = archiveManifest.shards || [];
+
+      if (scope === 'all') {
+        const uncached = shards.filter(s => !archiveShardCache.has(s.month));
+        if (uncached.length > 0) {
+          let loadedCount = shards.length - uncached.length;
+          const batchSize = 4;
+          for (let i = 0; i < uncached.length; i += batchSize) {
+            const batch = uncached.slice(i, i + batchSize);
+            await Promise.all(batch.map(async s => {
+              await loadArchiveShard(s);
+              loadedCount++;
+              const statusEl = document.getElementById('archiveShardStatus');
+              if (statusEl) statusEl.innerText = `Loaded ${loadedCount} of ${shards.length} monthly shards`;
+            }));
+          }
+        }
+        const combined = [];
+        for (const s of shards) {
+          const rows = archiveShardCache.get(s.month) || [];
+          for (let j = 0; j < rows.length; j++) combined.push(rows[j]);
+        }
+        activeArchiveRows = combined;
+        document.getElementById('archiveShardStatus').innerText = `Showing all ${shards.length} monthly shards (${combined.length.toLocaleString()} records)`;
+      } else {
+        const target = shards.find(s => s.month === scope);
+        if (target) {
+          activeArchiveRows = await loadArchiveShard(target);
+          document.getElementById('archiveShardStatus').innerText = `Showing ${target.label} (${activeArchiveRows.length.toLocaleString()} records)`;
+        } else {
+          activeArchiveRows = [];
+        }
+      }
+
+      populateCourtFilter();
+      return activeArchiveRows;
+    } catch (e) {
+      console.error("Error loading archive shards:", e);
+      showToast("Error loading historical archive.");
+      return [];
+    }
+  }
+
+  async function onArchiveMonthChange() {
+    document.getElementById('tableBody').innerHTML = `<tr><td colspan="15" class="text-center py-5 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div> Loading selected archive period...</td></tr>`;
+    await loadArchiveData();
+    applyFilters();
   }
 
   async function searchHistoricalArchive() {
-    await loadArchiveData();
-    switchDataset('archive');
+    showToast("Searching full historical archive...");
+    await loadArchiveData('all');
+    await switchDataset('archive');
   }
 
   async function loadData() {
     try {
-      const [resDaily, resAdv] = await Promise.all([
-        fetch('data/daily_court_lists.json').catch(() => null),
-        fetch('data/advanced_lists.json').catch(() => null)
+      const [dailyRes, advRes, manifestRes] = await Promise.all([
+        fetchJsonGz('data/daily_court_lists.json.gz').catch(() => null),
+        fetchJsonGz('data/advanced_lists.json.gz').catch(() => null),
+        fetch('data/archive/manifest.json').then(r => r.ok ? r.json() : null).catch(() => null)
       ]);
 
-      if (resDaily && resDaily.ok) {
-        dailyData = await resDaily.json();
+      if (Array.isArray(dailyRes)) {
+        dailyData = dailyRes;
       }
-      if (resAdv && resAdv.ok) {
-        advanceData = await resAdv.json();
+      if (Array.isArray(advRes)) {
+        advanceData = advRes;
+      }
+      if (manifestRes) {
+        archiveManifest = manifestRes;
+        document.getElementById('archiveCount').innerText = (archiveManifest.total_records || 0).toLocaleString();
+        populateArchiveMonthFilter();
       }
 
       document.getElementById('dailyCount').innerText = dailyData.length.toLocaleString();
       document.getElementById('advanceCount').innerText = advanceData.length.toLocaleString();
-      document.getElementById('lastUpdatedTime').innerText = `Loaded ${dailyData.length} recent + ${advanceData.length} advance appearances`;
+      const latestNote = (archiveManifest && archiveManifest.latest_court_date) ? `Latest docket: ${archiveManifest.latest_court_date} • ` : '';
+      document.getElementById('lastUpdatedTime').innerText = `${latestNote}${dailyData.length.toLocaleString()} recent + ${advanceData.length.toLocaleString()} advance`;
       updateWatchlistBadge();
 
       populateCourtFilter();
@@ -530,8 +650,8 @@
         document.getElementById('searchInput').value = fileParam;
         document.getElementById('filterBannerText').innerText = `File #${fileParam}`;
         document.getElementById('filterBanner').classList.remove('d-none');
-        // If file not in recent, automatically load archive
-        const existsRecent = dailyData.some(d => (d.file_number || '').includes(fileParam));
+        // If file not in recent, automatically search full historical archive
+        const existsRecent = dailyData.some(d => (d.file_number || '').toLowerCase().includes(fileParam.toLowerCase()));
         if (!existsRecent) {
           await searchHistoricalArchive();
           return;
@@ -542,7 +662,7 @@
         document.getElementById('filterBanner').classList.remove('d-none');
       }
 
-      switchDataset('daily');
+      await switchDataset('daily');
     } catch (err) {
       console.error('Error loading datasets:', err);
       document.getElementById('tableBody').innerHTML = `<tr><td colspan="15" class="text-center text-danger py-4">Error loading data files. Please run the scraper pipeline.</td></tr>`;
@@ -571,11 +691,13 @@
   }
 
   function populateCourtFilter() {
+    const select = document.getElementById('courtNameFilter');
+    const prevValue = select.value;
     const allCourts = new Set();
     dailyData.forEach(d => d.court_name && allCourts.add(d.court_name));
     advanceData.forEach(d => d.court_name && allCourts.add(d.court_name));
+    archiveShardCache.forEach(rows => rows.forEach(d => d.court_name && allCourts.add(d.court_name)));
 
-    const select = document.getElementById('courtNameFilter');
     select.innerHTML = '<option value="">All Courts</option>';
     Array.from(allCourts).sort().forEach(court => {
       const opt = document.createElement('option');
@@ -583,6 +705,9 @@
       opt.innerText = court;
       select.appendChild(opt);
     });
+    if (prevValue && allCourts.has(prevValue)) {
+      select.value = prevValue;
+    }
   }
 
   async function switchDataset(type) {
@@ -597,10 +722,19 @@
 
     const isDaily = (type === 'daily' || type === 'archive' || type === 'watchlist');
     document.getElementById('statusFilterContainer').style.display = isDaily ? 'block' : 'none';
+    document.getElementById('archiveMonthBar').classList.toggle('d-none', type !== 'archive');
 
-    if (type === 'archive' && archiveData === null) {
-      document.getElementById('tableBody').innerHTML = `<tr><td colspan="15" class="text-center py-5 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div> Loading complete historical archive index...</td></tr>`;
+    if (type === 'archive' && activeArchiveRows.length === 0) {
+      document.getElementById('tableBody').innerHTML = `<tr><td colspan="15" class="text-center py-5 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div> Loading historical archive shards...</td></tr>`;
       await loadArchiveData();
+    } else if (type === 'watchlist' && trackedFiles.size > 0 && archiveShardCache.size === 0) {
+      // If any tracked file isn't in recent/advance, load archive shards so older tracked cases appear too
+      const recentSet = new Set([...dailyData, ...advanceData].map(r => r.file_number));
+      const needsArchive = Array.from(trackedFiles).some(fn => !recentSet.has(fn));
+      if (needsArchive) {
+        document.getElementById('tableBody').innerHTML = `<tr><td colspan="15" class="text-center py-5 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div> Loading historical records for tracked cases...</td></tr>`;
+        await loadArchiveData('all');
+      }
     }
 
     renderTableHeader();
@@ -630,6 +764,27 @@
     `;
   }
 
+  function getWatchlistRecords() {
+    const seen = new Set();
+    const result = [];
+    const sources = [];
+    archiveShardCache.forEach(rows => sources.push(rows));
+    sources.push(dailyData, advanceData);
+
+    for (const list of sources) {
+      for (let i = 0; i < list.length; i++) {
+        const r = list[i];
+        if (!trackedFiles.has(r.file_number)) continue;
+        const key = `${r.court_level}|${r.court_name}|${r.court_date}|${r.file_number}|${r.cnt}|${r.room}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(r);
+        }
+      }
+    }
+    return result;
+  }
+
   function applyFilters() {
     const query = document.getElementById('searchInput').value.toLowerCase().trim();
     const courtLevel = document.getElementById('courtLevelFilter').value;
@@ -643,10 +798,9 @@
     } else if (currentDataset === 'advance') {
       data = advanceData;
     } else if (currentDataset === 'archive') {
-      data = archiveData || [];
+      data = activeArchiveRows;
     } else if (currentDataset === 'watchlist') {
-      const allAvailable = archiveData ? [...archiveData, ...advanceData] : [...dailyData, ...advanceData];
-      data = allAvailable.filter(r => trackedFiles.has(r.file_number));
+      data = getWatchlistRecords();
     }
 
     filteredData = data.filter(r => {
