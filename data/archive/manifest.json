@@ -1,12 +1,12 @@
 {
-  "total_records": 264663,
-  "latest_court_date": "17-DEC-2026",
+  "total_records": 269235,
+  "latest_court_date": "18-DEC-2026",
   "shards": [
     {
       "month": "2026-12",
       "label": "Dec 2026",
       "file": "data/archive/2026-12.json.gz",
-      "count": 73841
+      "count": 78413
     },
     {
       "month": "2026-11",
